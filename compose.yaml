@@ -2,6 +2,8 @@ name: wbengine-admin
 services:
   app:
     build: .
+    # Start again after a Docker restart or a server reboot (Docker is enabled at boot).
+    restart: unless-stopped
     environment:
       DATABASE_PATH: /app/data/admin.sqlite
       MASTER_KEY: ${MASTER_KEY:?}
