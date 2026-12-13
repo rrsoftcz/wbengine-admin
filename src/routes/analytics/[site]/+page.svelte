@@ -18,7 +18,8 @@
     const day = 86400000;
     const iso = (ms: number) => new Date(ms).toISOString().slice(0, 10);
     const yesterday = () => { const now = new Date(); return Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()) - day; };
-    const presets = [7, 14, 30, 60].map(days => ({ days }));
+    // A preset ending yesterday reaches back `days` days from today: the site must keep at least one more.
+    const presets = $derived([7, 14, 30, 60, 90, 180].filter(days => days < data.retentionDays).map(days => ({ days })));
     const presetHref = (days: number) => `?from=${iso(yesterday() - (days - 1) * day)}&to=${iso(yesterday())}&granularity=${days > 31 ? 'week' : 'day'}`;
     const span = $derived(Math.round((Date.parse(data.range.to) - Date.parse(data.range.from)) / day) + 1);
     const activePreset = $derived(data.range.to === iso(yesterday()) ? presets.find(p => p.days === span)?.days : undefined);
@@ -94,7 +95,7 @@
                 </label>
                 <button class="btn btn-primary" type="submit">{t('analytics.period.show')}</button>
             </form>
-            <p class="hint mt-2">{t('analytics.period.longest')}</p>
+            <p class="hint mt-2">{t('analytics.period.longest', { days: data.retentionDays })}</p>
         </details>
     </section>
 

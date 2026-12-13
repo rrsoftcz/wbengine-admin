@@ -35,12 +35,21 @@ function isoDate(value: unknown): value is string {
 }
 function dateMs(value: string): number { return Date.parse(`${value}T00:00:00.000Z`); }
 function formatDate(value: number): string { return new Date(value).toISOString().slice(0, 10); }
-function assertRange(value: AnalyticsRange): AnalyticsRange {
-    if (!value || !isoDate(value.from) || !isoDate(value.to) || !['day', 'week', 'month'].includes(value.granularity) || dateMs(value.to) < dateMs(value.from) || (dateMs(value.to) - dateMs(value.from)) / dayMs >= 62)
+/** What a site keeps when it does not say: WBengine before the retention was reported, and its default. */
+export const DEFAULT_RETENTION_DAYS = 62;
+/** The longest retention WBengine allows (analytics.retentionDays, 31 to 365). */
+export const MAX_RETENTION_DAYS = 365;
+/** How many days of history the site keeps, from discovery (capabilities.analytics.retention_days). */
+export function analyticsRetentionDays(capabilities: Capabilities): number {
+    const value = capabilities.analytics?.retention_days;
+    return Number.isSafeInteger(value) && (value as number) >= 31 && (value as number) <= MAX_RETENTION_DAYS ? value as number : DEFAULT_RETENTION_DAYS;
+}
+function assertRange(value: AnalyticsRange, retention: number = DEFAULT_RETENTION_DAYS): AnalyticsRange {
+    if (!value || !isoDate(value.from) || !isoDate(value.to) || !['day', 'week', 'month'].includes(value.granularity) || dateMs(value.to) < dateMs(value.from) || (dateMs(value.to) - dateMs(value.from)) / dayMs >= retention)
         throw Error('Invalid analytics period');
     return value;
 }
-export function parseAnalyticsRange(params: URLSearchParams, now: Date = new Date()): AnalyticsRange {
+export function parseAnalyticsRange(params: URLSearchParams, now: Date = new Date(), retention: number = DEFAULT_RETENTION_DAYS): AnalyticsRange {
     if (!(params instanceof URLSearchParams) || !Number.isFinite(now.getTime())) throw Error('Invalid analytics period');
     const keys = [...params.keys()];
     if (keys.some((key, index) => !['from', 'to', 'granularity'].includes(key) || keys.indexOf(key) !== index)) throw Error('Invalid analytics parameters');
@@ -48,7 +57,7 @@ export function parseAnalyticsRange(params: URLSearchParams, now: Date = new Dat
     const to = params.get('to') ?? formatDate(dateMs(today) - dayMs);
     const from = params.get('from') ?? formatDate(dateMs(to) - 29 * dayMs);
     const granularity = params.get('granularity') ?? 'day';
-    return assertRange({ from, to, granularity: granularity as AnalyticsGranularity });
+    return assertRange({ from, to, granularity: granularity as AnalyticsGranularity }, retention);
 }
 function isObject(value: unknown): value is Record<string, unknown> {
     return !!value && typeof value === 'object' && !Array.isArray(value) && (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null);
@@ -97,8 +106,8 @@ function expectedPeriods(range: AnalyticsRange): string[] {
 function validTop(value: unknown, nameKey: 'title' | 'name', countKey: 'views' | 'appearances'): boolean {
     return Array.isArray(value) && value.length <= 10 && value.every(item => isObject(item) && Number.isSafeInteger(item.id) && (item.id as number) > 0 && typeof item[nameKey] === 'string' && Buffer.byteLength(item[nameKey] as string) <= 255 && count(item[countKey]));
 }
-export function validateAnalyticsOverview(value: unknown, expected: AnalyticsRange): AnalyticsOverview {
-    const range = assertRange(expected);
+export function validateAnalyticsOverview(value: unknown, expected: AnalyticsRange, retention: number = DEFAULT_RETENTION_DAYS): AnalyticsOverview {
+    const range = assertRange(expected, retention);
     if (!isObject(value) || !validTimezone(value.timezone) || !isObject(value.period) || value.period.from !== range.from || value.period.to !== range.to || value.period.granularity !== range.granularity || typeof value.period.complete !== 'boolean' || !counts(value.totals) || !counts(value.lifetime_totals) || !Array.isArray(value.series) || !validTop(value.top_pages, 'title', 'views') || !validTop(value.top_articles, 'title', 'views') || !validTop(value.top_boxes, 'name', 'appearances'))
         throw Error('Invalid analytics response');
     const periods = expectedPeriods(range);
@@ -144,11 +153,15 @@ export function createAnalyticsGateway(options: AnalyticsOptions) {
         supported() { return options.capabilities.analytics?.read === true; },
         blockers() { return analyticsBlockers(options.role, options.scopes, options.capabilities); },
         canRead() { return canReadAnalytics(options.role, options.scopes, options.capabilities); },
+        retentionDays() { return analyticsRetentionDays(options.capabilities); },
+        /** Whether the site keeps the whole period: a longer one is refused before any call. */
+        allows(input: AnalyticsRange) { try { assertRange(input, this.retentionDays()); return true; } catch { return false; } },
         async overview(input: AnalyticsRange): Promise<AnalyticsOverview> {
             if (!this.canRead()) throw new RemoteFailure(403, 'forbidden');
-            const range = assertRange(input);
+            const retention = this.retentionDays();
+            const range = assertRange(input, retention);
             const reply = await options.call({ operation: 'analyticsOverview', ...range });
-            return validateAnalyticsOverview(reply.data, range);
+            return validateAnalyticsOverview(reply.data, range, retention);
         },
     };
 }

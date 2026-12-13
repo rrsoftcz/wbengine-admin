@@ -1,6 +1,7 @@
 <script lang="ts">
     import type { AnalyticsSeriesPoint } from '#lib/server/analytics.ts';
     import { t, intl } from '#lib/i18n/client.ts';
+    import { chartTicks } from '#lib/chart-axis.ts';
     type Metric = 'page_views' | 'article_views' | 'box_appearances';
     let { series, metric = 'page_views', label = '' }: { series: AnalyticsSeriesPoint[]; metric?: Metric; label?: string } = $props();
 
@@ -8,18 +9,13 @@
     const nf = $derived(new Intl.NumberFormat(intl()));
     const heading = $derived(label || t('analytics.metric.pageViews'));
     const values = $derived(series.map(point => point[metric]));
-    // Upper axis limit rounded to a round number (1, 2, 5 times a power of ten).
-    const maximum = $derived.by(() => {
-        const peak = Math.max(1, ...values);
-        const power = 10 ** Math.floor(Math.log10(peak));
-        for (const step of [1, 2, 5, 10]) if (peak <= step * power) return step * power;
-        return peak;
-    });
+    // Whole, round steps: the top tick is the axis limit.
+    const ticks = $derived(chartTicks(values));
+    const maximum = $derived(ticks[ticks.length - 1]);
     const x = (index: number) => series.length < 2 ? (left + width - right) / 2 : left + index * (width - left - right) / (series.length - 1);
     const y = (value: number) => top + (height - top - bottom) * (1 - value / maximum);
     const line = $derived(values.map((value, index) => `${x(index).toFixed(1)},${y(value).toFixed(1)}`).join(' '));
     const area = $derived(series.length < 2 ? '' : `${x(0).toFixed(1)},${y(0)} ${line} ${x(series.length - 1).toFixed(1)},${y(0)}`);
-    const ticks = $derived([0, 1, 2, 3, 4].map(i => (maximum * i) / 4));
     const labelIndexes = $derived.by(() => {
         const count = Math.min(6, series.length);
         if (count < 2) return series.length ? [0] : [];
