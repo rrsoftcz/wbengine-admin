@@ -105,3 +105,31 @@ test('overview keeps the split by language of WBengine 6.7 and never fails on a 
     // A site older than 6.7 sends neither field: the result has neither.
     assert.equal('per_locale' in validateAnalyticsOverview(validOverview, validRange), false);
 });
+
+import { analyticsRetentionDays } from '../src/lib/server/analytics.ts';
+test('the retention a site reports bounds the period; an older site or a bad value means the 62 day default', () => {
+    assert.equal(analyticsRetentionDays({ analytics: { read: true, retention_days: 120 } }), 120);
+    assert.equal(analyticsRetentionDays({ analytics: { read: true, retention_days: 31 } }), 31);
+    for (const value of [undefined, 30, 366, 62.5, '120', -1]) {
+        assert.equal(analyticsRetentionDays({ analytics: { read: true, retention_days: value as number } }), 62);
+    }
+    const now = new Date('2026-10-27T12:00:00Z');
+    const ninety = 'from=2026-07-29&to=2026-10-26';
+    assert.throws(() => parseAnalyticsRange(new URLSearchParams(ninety), now));
+    assert.deepEqual(parseAnalyticsRange(new URLSearchParams(ninety), now, 120), { from: '2026-07-29', to: '2026-10-26', granularity: 'day' });
+    assert.deepEqual(parseAnalyticsRange(new URLSearchParams('from=2026-09-26&to=2026-10-26'), now, 31).from, '2026-09-26', '31 dates fit 31 days');
+    assert.throws(() => parseAnalyticsRange(new URLSearchParams('from=2026-09-25&to=2026-10-26'), now, 31), '32 dates do not');
+});
+
+test('the gateway refuses a period longer than the site keeps without calling it, and allows a longer one when the site keeps more', async () => {
+    let calls = 0;
+    const call = async () => { calls++; return { data: validOverview, etag: null }; };
+    const short = createAnalyticsGateway({ role: 'editor', scopes: ['analytics:read'], capabilities: { analytics: { read: true, retention_days: 31 } }, call });
+    assert.equal(short.retentionDays(), 31);
+    assert.equal(short.allows({ from: '2026-09-01', to: '2026-10-26', granularity: 'week' }), false);
+    await assert.rejects(short.overview({ from: '2026-09-01', to: '2026-10-26', granularity: 'week' }));
+    assert.equal(calls, 0);
+    const long = createAnalyticsGateway({ role: 'editor', scopes: ['analytics:read'], capabilities: { analytics: { read: true, retention_days: 365 } }, call });
+    assert.equal(long.allows({ from: '2026-01-01', to: '2026-10-26', granularity: 'month' }), true);
+    assert.deepEqual(await long.overview(validRange), validOverview);
+});

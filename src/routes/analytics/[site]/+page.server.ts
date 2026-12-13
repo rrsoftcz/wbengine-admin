@@ -1,7 +1,7 @@
 import { error } from '@sveltejs/kit';
 import { connectContent, siteId } from '#lib/server/content.ts';
 import { contentLoad } from '#lib/server/content-web.ts';
-import { parseAnalyticsRange } from '#lib/server/analytics.ts';
+import { DEFAULT_RETENTION_DAYS, MAX_RETENTION_DAYS, parseAnalyticsRange } from '#lib/server/analytics.ts';
 import { signedIn } from '#lib/server/web.ts';
 import type { PageServerLoad } from './$types';
 export const load: PageServerLoad = async (e) => {
@@ -10,12 +10,15 @@ export const load: PageServerLoad = async (e) => {
         const session = signedIn(e);
         const id = siteId(e.params.site);
         let range;
-        try { range = parseAnalyticsRange(e.url.searchParams); }
-        catch { error(400, e.locals.t('analytics.period.invalid')); }
+        // The site's own limit is known only after connecting: first the longest WBengine allows.
+        try { range = parseAnalyticsRange(e.url.searchParams, undefined, MAX_RETENTION_DAYS); }
+        catch { error(400, e.locals.t('analytics.period.invalid', { days: MAX_RETENTION_DAYS })); }
         const connection = await connectContent(session, id);
         const blockers = connection.analytics?.blockers() ?? ['disabled'];
-        if (!connection.analytics || blockers.length) return { site: connection.site, available: false, blockers, range };
+        const retentionDays = connection.analytics?.retentionDays() ?? DEFAULT_RETENTION_DAYS;
+        if (!connection.analytics || blockers.length) return { site: connection.site, available: false, blockers, range, retentionDays };
+        if (!connection.analytics.allows(range)) error(400, e.locals.t('analytics.period.invalid', { days: retentionDays }));
         const overview = await connection.analytics.overview(range);
-        return { site: connection.site, available: true, blockers: [] as string[], range, overview };
+        return { site: connection.site, available: true, blockers: [] as string[], range, retentionDays, overview };
     });
 };

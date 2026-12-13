@@ -14,6 +14,8 @@ export type Role = 'editor' | 'siteadmin' | 'global';
 export type Capabilities = Record<string, {
     read?: boolean;
     write?: boolean;
+    /** analytics only: the days of history the site keeps, reported by WBengine after 6.7.1. */
+    retention_days?: number;
 }>;
 export interface BoxType {
     type: string;
