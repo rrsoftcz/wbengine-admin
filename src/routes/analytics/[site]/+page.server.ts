@@ -18,7 +18,8 @@ export const load: PageServerLoad = async (e) => {
         const retentionDays = connection.analytics?.retentionDays() ?? DEFAULT_RETENTION_DAYS;
         if (!connection.analytics || blockers.length) return { site: connection.site, available: false, blockers, range, retentionDays };
         if (!connection.analytics.allows(range)) error(400, e.locals.t('analytics.period.invalid', { days: retentionDays }));
-        const overview = await connection.analytics.overview(range);
-        return { site: connection.site, available: true, blockers: [] as string[], range, retentionDays, overview };
+        // The period before, for the comparison line: the page works without it.
+        const [overview, previous] = await Promise.all([connection.analytics.overview(range), connection.analytics.previousOverview(range)]);
+        return { site: connection.site, available: true, blockers: [] as string[], range, retentionDays, overview, previous };
     });
 };

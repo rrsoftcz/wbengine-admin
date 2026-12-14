@@ -133,3 +133,52 @@ test('the gateway refuses a period longer than the site keeps without calling it
     assert.equal(long.allows({ from: '2026-01-01', to: '2026-10-26', granularity: 'month' }), true);
     assert.deepEqual(await long.overview(validRange), validOverview);
 });
+
+import { previousRange } from '../src/lib/server/analytics.ts';
+const withVisitors = {
+    ...validOverview,
+    visitors: true,
+    totals: { ...validOverview.totals, visitors: 4 },
+    lifetime_totals: { ...validOverview.lifetime_totals, visitors: 70 },
+    series: [{ ...validOverview.series[0]!, visitors: 1 }, { ...validOverview.series[1]!, visitors: 3 }],
+};
+
+test('a site that counts visitors (WBengine 6.9) reports them everywhere, and they add up', () => {
+    assert.deepEqual(validateAnalyticsOverview(withVisitors, validRange), withVisitors);
+    for (const value of [
+        { ...withVisitors, totals: { ...withVisitors.totals, visitors: 5 } },
+        { ...withVisitors, lifetime_totals: { ...validOverview.lifetime_totals } },
+        { ...withVisitors, series: [validOverview.series[0], withVisitors.series[1]] },
+        { ...withVisitors, series: [{ ...withVisitors.series[0]!, visitors: -1 }, withVisitors.series[1]] },
+    ]) assert.throws(() => validateAnalyticsOverview(value, validRange));
+});
+
+test('visitors are dropped when the site does not count them, and an older site has no visitors field at all', () => {
+    const off = validateAnalyticsOverview({ ...withVisitors, visitors: false }, validRange);
+    assert.equal(off.visitors, false);
+    assert.equal('visitors' in off.totals, false);
+    assert.equal('visitors' in off.series[0]!, false);
+    assert.equal('visitors' in validateAnalyticsOverview(validOverview, validRange), false);
+});
+
+test('the previous period is as long, ends the day before, keeps the summary, and is null when the site no longer keeps it', () => {
+    const now = new Date('2026-12-14T10:00:00Z');
+    assert.deepEqual(previousRange({ from: '2026-11-15', to: '2026-12-14', granularity: 'day' }, 62, now), { from: '2026-10-16', to: '2026-11-14', granularity: 'day' });
+    assert.deepEqual(previousRange({ from: '2026-12-07', to: '2026-12-13', granularity: 'week' }, 62, now), { from: '2026-11-30', to: '2026-12-06', granularity: 'week' });
+    // 62 days kept, today included: the default 30 days against the 30 before fits, 31 against 31 does not.
+    assert.deepEqual(previousRange({ from: '2026-11-14', to: '2026-12-13', granularity: 'day' }, 62, now), { from: '2026-10-15', to: '2026-11-13', granularity: 'day' });
+    assert.equal(previousRange({ from: '2026-11-13', to: '2026-12-13', granularity: 'day' }, 62, now), null);
+});
+
+test('the gateway loads the previous period, and never fails the page when it cannot', async () => {
+    const now = new Date('2026-10-27T10:00:00Z');
+    const asked: string[] = [];
+    const previous = { ...validOverview, period: { from: '2026-10-23', to: '2026-10-24', granularity: 'day', complete: true }, series: [{ ...validOverview.series[0]!, period_start: '2026-10-23' }, { ...validOverview.series[1]!, period_start: '2026-10-24' }] };
+    const gateway = createAnalyticsGateway({ role: 'editor', scopes: ['analytics:read'], capabilities: { analytics: { read: true } }, call: async (c) => { asked.push(`${(c as { from: string }).from}`); return { data: previous, etag: null }; } });
+    assert.deepEqual(await gateway.previousOverview(validRange, now), previous);
+    assert.deepEqual(asked, ['2026-10-23']);
+    const failing = createAnalyticsGateway({ role: 'editor', scopes: ['analytics:read'], capabilities: { analytics: { read: true } }, call: async () => { throw new Error('down'); } });
+    assert.equal(await failing.previousOverview(validRange, now), null);
+    assert.equal(await gateway.previousOverview(validRange, new Date('2027-06-01T00:00:00Z')), null, 'older than the site keeps: no call');
+    assert.equal(asked.length, 1);
+});

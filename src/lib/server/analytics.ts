@@ -3,7 +3,8 @@ import type { Capabilities, Role } from './content.ts';
 
 export type AnalyticsGranularity = 'day' | 'week' | 'month';
 export interface AnalyticsRange { from: string; to: string; granularity: AnalyticsGranularity }
-export interface AnalyticsCounts { page_views: number; article_views: number; box_appearances: number }
+/** visitors: daily visitors, present when the site counts them (WBengine 6.9 with its migration). A week or month adds up its days. */
+export interface AnalyticsCounts { page_views: number; article_views: number; box_appearances: number; visitors?: number }
 export interface AnalyticsSeriesPoint extends AnalyticsCounts { period_start: string }
 /** The period of one language. A null locale is the views counted before the site recorded languages. */
 export interface AnalyticsLocaleRow extends AnalyticsCounts { locale: string | null }
@@ -19,6 +20,8 @@ export interface AnalyticsOverview {
     /** Present when the site is WBengine 6.7 or newer: whether it records views per language, and the split. */
     per_locale?: boolean;
     by_locale?: AnalyticsLocaleRow[];
+    /** True when the site counts daily visitors: every count then has visitors. */
+    visitors?: boolean;
 }
 interface AnalyticsOptions {
     role: Role;
@@ -73,7 +76,7 @@ function localeRows(value: unknown): AnalyticsLocaleRow[] {
     for (const item of value) {
         if (!isObject(item) || !counts(item)) return [];
         if (item.locale !== null && (typeof item.locale !== 'string' || !/^[A-Za-z]{2,3}([_-][A-Za-z0-9]{2,5})?$/.test(item.locale))) return [];
-        rows.push({ locale: item.locale as string | null, page_views: item.page_views, article_views: item.article_views, box_appearances: item.box_appearances });
+        rows.push({ locale: item.locale as string | null, page_views: item.page_views, article_views: item.article_views, box_appearances: item.box_appearances, ...(count(item.visitors) ? { visitors: item.visitors } : {}) });
     }
     return rows;
 }
@@ -122,20 +125,41 @@ export function validateAnalyticsOverview(value: unknown, expected: AnalyticsRan
         totals.box_appearances += point.box_appearances;
     }
     if (totals.page_views !== safe.totals.page_views || totals.article_views !== safe.totals.article_views || totals.box_appearances !== safe.totals.box_appearances) throw Error('Analytics totals do not match the time series');
+    // Visitors are all or nothing: a site that says it counts them must report them everywhere, and they must add up.
+    const visitors = value.visitors === true;
+    if (visitors) {
+        if (!count(safe.totals.visitors) || !count(safe.lifetime_totals.visitors) || !safe.series.every(point => count(point.visitors))) throw Error('Invalid analytics visitors');
+        if (safe.series.reduce((sum, point) => sum + (point.visitors as number), 0) !== safe.totals.visitors) throw Error('Analytics visitors do not match the time series');
+    }
+    const withVisitors = (from: AnalyticsCounts) => visitors ? { visitors: from.visitors as number } : {};
     return {
         timezone: safe.timezone,
         period: { from: range.from, to: range.to, granularity: range.granularity, complete: safe.period.complete },
-        totals: { page_views: safe.totals.page_views, article_views: safe.totals.article_views, box_appearances: safe.totals.box_appearances },
-        lifetime_totals: { page_views: safe.lifetime_totals.page_views, article_views: safe.lifetime_totals.article_views, box_appearances: safe.lifetime_totals.box_appearances },
+        totals: { page_views: safe.totals.page_views, article_views: safe.totals.article_views, box_appearances: safe.totals.box_appearances, ...withVisitors(safe.totals) },
+        lifetime_totals: { page_views: safe.lifetime_totals.page_views, article_views: safe.lifetime_totals.article_views, box_appearances: safe.lifetime_totals.box_appearances, ...withVisitors(safe.lifetime_totals) },
         series: periods.map((period_start, i) => {
             const point = safe.series[i];
-            return { period_start, page_views: point.page_views, article_views: point.article_views, box_appearances: point.box_appearances };
+            return { period_start, page_views: point.page_views, article_views: point.article_views, box_appearances: point.box_appearances, ...withVisitors(point) };
         }),
         top_pages: safe.top_pages.map(item => ({ id: item.id, title: item.title, views: item.views })),
         top_articles: safe.top_articles.map(item => ({ id: item.id, title: item.title, views: item.views })),
         top_boxes: safe.top_boxes.map(item => ({ id: item.id, name: item.name, appearances: item.appearances })),
         ...(typeof value.per_locale === 'boolean' ? { per_locale: value.per_locale, by_locale: value.per_locale ? localeRows(value.by_locale) : [] } : {}),
+        ...(typeof value.visitors === 'boolean' ? { visitors } : {}),
     } as AnalyticsOverview;
+}
+/**
+ * The period just before a range, as long and with the same summary: for 2026-11-15 to 2026-12-14 that is
+ * 2026-10-16 to 2026-11-14. Null when its first day is older than the site keeps (`retention` days up to
+ * today; one day of margin, because the site's day can be ahead of UTC).
+ */
+export function previousRange(range: AnalyticsRange, retention: number = DEFAULT_RETENTION_DAYS, now: Date = new Date()): AnalyticsRange | null {
+    const days = Math.round((dateMs(range.to) - dateMs(range.from)) / dayMs) + 1;
+    const to = dateMs(range.from) - dayMs;
+    const from = to - (days - 1) * dayMs;
+    const today = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+    if (from < today - (retention - 2) * dayMs) return null;
+    return { from: formatDate(from), to: formatDate(to), granularity: range.granularity };
 }
 export function canReadAnalytics(role: Role, scopes: string[], capabilities: Capabilities): boolean {
     return ['editor', 'siteadmin', 'global'].includes(role) && scopes.includes('analytics:read') && capabilities.analytics?.read === true;
@@ -162,6 +186,12 @@ export function createAnalyticsGateway(options: AnalyticsOptions) {
             const range = assertRange(input, retention);
             const reply = await options.call({ operation: 'analyticsOverview', ...range });
             return validateAnalyticsOverview(reply.data, range, retention);
+        },
+        /** The overview of the period before, for comparison. Null when the site no longer keeps it or the call fails: the page works without it. */
+        async previousOverview(input: AnalyticsRange, now: Date = new Date()): Promise<AnalyticsOverview | null> {
+            const range = previousRange(input, this.retentionDays(), now);
+            if (!range) return null;
+            try { return await this.overview(range); } catch { return null; }
         },
     };
 }
