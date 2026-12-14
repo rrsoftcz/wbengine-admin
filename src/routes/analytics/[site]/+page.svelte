@@ -6,13 +6,17 @@
     import type { PageData } from './$types';
     let { data }: { data: PageData } = $props();
     const number = (value: number) => new Intl.NumberFormat(intl()).format(value);
-    type Metric = 'page_views' | 'article_views' | 'box_appearances';
+    type Metric = 'page_views' | 'article_views' | 'box_appearances' | 'visitors';
+    const hasVisitors = $derived(data.overview?.visitors === true);
     const metrics = $derived<{ key: Metric; label: string; title: string }[]>([
+        ...(hasVisitors ? [{ key: 'visitors' as const, label: t('analytics.metric.visitors'), title: t('analytics.trend.title.visitors') }] : []),
         { key: 'page_views', label: t('analytics.metric.pageViews'), title: t('analytics.trend.title.pageViews') },
         { key: 'article_views', label: t('analytics.metric.articleViews'), title: t('analytics.trend.title.articleViews') },
         { key: 'box_appearances', label: t('analytics.metric.boxAppearances'), title: t('analytics.trend.title.boxAppearances') }
     ]);
-    let metric = $state<Metric>('page_views');
+    // Visitors first when the site counts them: the number most people ask for.
+    const initialMetric = (): Metric => (data.overview?.visitors === true ? 'visitors' : 'page_views');
+    let metric = $state<Metric>(initialMetric());
     const current = $derived(metrics.find(item => item.key === metric) ?? metrics[0]);
 
     const day = 86400000;
@@ -24,13 +28,24 @@
     const span = $derived(Math.round((Date.parse(data.range.to) - Date.parse(data.range.from)) / day) + 1);
     const activePreset = $derived(data.range.to === iso(yesterday()) ? presets.find(p => p.days === span)?.days : undefined);
 
-    // Trend: sum of the second half of the period against the first half.
+    // The comparison with the period before, only when that period was fully measured: else it compares with days of no data.
+    const compare = $derived(data.previous && data.previous.period.complete ? data.previous : null);
+    const previousLabel = $derived(data.previous ? t('analytics.chart.legend.previous', { from: data.previous.period.from, to: data.previous.period.to }) : '');
+    // Trend: the period against the previous one when there is one, else its second half against its first half.
     function trend(key: Metric) {
         const series = data.overview?.series ?? [];
-        const half = Math.floor(series.length / 2);
-        if (half < 1) return null;
-        const sum = (items: typeof series) => items.reduce((total, point) => total + point[key], 0);
-        const first = sum(series.slice(0, half)), second = sum(series.slice(series.length - half));
+        const sum = (items: typeof series) => items.reduce((total, point) => total + (point[key] ?? 0), 0);
+        let first: number, second: number;
+        const before = compare?.totals[key];
+        if (compare && before !== undefined) {
+            first = before;
+            second = data.overview?.totals[key] ?? 0;
+        } else {
+            const half = Math.floor(series.length / 2);
+            if (half < 1) return null;
+            first = sum(series.slice(0, half));
+            second = sum(series.slice(series.length - half));
+        }
         if (first === 0) return second > 0 ? { text: t('analytics.trend.upFromZero'), tone: 'badge-ok' } : null;
         const pct = Math.round((second - first) * 100 / first);
         if (pct === 0) return { text: t('analytics.trend.noChange'), tone: '' };
@@ -38,8 +53,8 @@
     }
     const sparkline = (key: Metric) => {
         const series = data.overview?.series ?? [];
-        const max = Math.max(1, ...series.map(p => p[key]));
-        return series.map((p, i) => `${series.length < 2 ? 50 : (i * 100 / (series.length - 1)).toFixed(1)},${(22 - p[key] * 20 / max).toFixed(1)}`).join(' ');
+        const max = Math.max(1, ...series.map(p => p[key] ?? 0));
+        return series.map((p, i) => `${series.length < 2 ? 50 : (i * 100 / (series.length - 1)).toFixed(1)},${(22 - (p[key] ?? 0) * 20 / max).toFixed(1)}`).join(' ');
     };
     const granularityLabel = $derived({ day: t('analytics.granularity.day'), week: t('analytics.granularity.week'), month: t('analytics.granularity.month') });
     const languageName = (code: string | null) => {
@@ -48,7 +63,9 @@
     };
     const languages = $derived(data.overview?.per_locale ? (data.overview.by_locale ?? []).map((row, i) => ({ id: i + 1, label: languageName(row.locale), value: row.page_views })) : []);
     const hasUnrecorded = $derived((data.overview?.by_locale ?? []).some(row => row.locale === null));
-    const empty = $derived(!!data.overview && data.overview.totals.page_views + data.overview.totals.article_views + data.overview.totals.box_appearances === 0);
+    const empty = $derived(!!data.overview && data.overview.totals.page_views + data.overview.totals.article_views + data.overview.totals.box_appearances + (data.overview.totals.visitors ?? 0) === 0);
+    const pagesPerVisitor = $derived(data.overview?.totals.visitors ? new Intl.NumberFormat(intl(), { maximumFractionDigits: 1 }).format(data.overview.totals.page_views / data.overview.totals.visitors) : null);
+    const trendTooltip = $derived(compare ? t('analytics.compare.tooltip', { from: compare.period.from, to: compare.period.to }) : t('analytics.trend.tooltip'));
 </script>
 
 <Breadcrumbs items={[{ label: t('analytics.breadcrumb.sites'), href: '/' }, { label: data.site.name, href: '/content/' + data.site.id }, { label: t('analytics.breadcrumb.analytics') }]} />
@@ -105,21 +122,29 @@
 
     <section aria-labelledby="summary" class="mb-6">
         <h2 id="summary" class="sr-only">{t('analytics.summary.heading')}</h2>
-        <ul class="grid gap-4 sm:grid-cols-3">
+        <ul class="grid gap-4 {metrics.length > 3 ? 'sm:grid-cols-2 xl:grid-cols-4' : 'sm:grid-cols-3'}">
             {#each metrics as item}
                 {@const tr = trend(item.key)}
                 <li class="card-flat">
                     <p class="text-sm font-semibold text-muted">{item.label}</p>
-                    <p class="mt-1 text-3xl font-bold tracking-tight">{number(data.overview.totals[item.key])}</p>
+                    <p class="mt-1 text-3xl font-bold tracking-tight">{number(data.overview.totals[item.key] ?? 0)}</p>
                     <div class="mt-2 flex items-center justify-between gap-2">
-                        {#if tr}<span class="badge {tr.tone}" title={t('analytics.trend.tooltip')}>{tr.text}</span>{:else}<span class="hint">{t('analytics.trend.none')}</span>{/if}
+                        {#if tr}<span class="badge {tr.tone}" title={trendTooltip}>{tr.text}</span>{:else}<span class="hint">{t('analytics.trend.none')}</span>{/if}
                         <svg viewBox="0 0 100 24" class="h-6 w-20 overflow-visible" aria-hidden="true" focusable="false"><polyline points={sparkline(item.key)} fill="none" class="stroke-brand" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" vector-effect="non-scaling-stroke" /></svg>
                     </div>
-                    <p class="hint mt-2">{t('analytics.summary.lifetime', { count: number(data.overview.lifetime_totals[item.key]) })}</p>
+                    {#if item.key === 'visitors'}
+                        {#if pagesPerVisitor}<p class="hint mt-2">{t('analytics.summary.pagesPerVisitor', { value: pagesPerVisitor })}</p>{/if}
+                        <p class="hint mt-1">{t('analytics.summary.lifetimeVisitors', { count: number(data.overview.lifetime_totals.visitors ?? 0) })}</p>
+                    {:else}
+                        <p class="hint mt-2">{t('analytics.summary.lifetime', { count: number(data.overview.lifetime_totals[item.key] ?? 0) })}</p>
+                    {/if}
                 </li>
             {/each}
         </ul>
-        <p class="hint mt-2">{t('analytics.summary.note')}</p>
+        <p class="hint mt-2">{compare ? t('analytics.summary.noteCompare', { from: compare.period.from, to: compare.period.to }) : t('analytics.summary.note')}</p>
+        {#if data.previous && !compare}<p class="hint mt-1">{t('analytics.compare.incomplete', { from: data.previous.period.from, to: data.previous.period.to })}</p>
+        {:else if !data.previous}<p class="hint mt-1">{t('analytics.compare.unavailable')}</p>{/if}
+        {#if hasVisitors}<p class="hint mt-1">{t('analytics.summary.visitorsNote')}</p>{/if}
     </section>
 
     {#if empty}
@@ -137,7 +162,7 @@
                     {/each}
                 </div>
             </div>
-            <AnalyticsChart series={data.overview.series} metric={metric} label={current.label} />
+            <AnalyticsChart series={data.overview.series} metric={metric} label={current.label} previous={compare?.series ?? null} previousLabel={previousLabel} />
         </section>
     {/if}
 
@@ -147,9 +172,10 @@
             <div class="mt-3 overflow-x-auto">
                 <table class="table">
                     <caption class="sr-only">{t('analytics.table.caption')}</caption>
-                    <thead><tr><th scope="col">{t('analytics.table.periodFrom')}</th><th scope="col" class="text-right">{t('analytics.table.pages')}</th><th scope="col" class="text-right">{t('analytics.table.articles')}</th><th scope="col" class="text-right">{t('analytics.table.boxes')}</th></tr></thead>
-                    <tbody>{#each data.overview.series as point (point.period_start)}
-                        <tr><th scope="row" class="whitespace-nowrap font-medium">{point.period_start}</th><td class="text-right">{number(point.page_views)}</td><td class="text-right">{number(point.article_views)}</td><td class="text-right">{number(point.box_appearances)}</td></tr>
+                    <thead><tr><th scope="col">{t('analytics.table.periodFrom')}</th>{#if hasVisitors}<th scope="col" class="text-right">{t('analytics.table.visitors')}</th>{/if}<th scope="col" class="text-right">{t('analytics.table.pages')}</th><th scope="col" class="text-right">{t('analytics.table.articles')}</th><th scope="col" class="text-right">{t('analytics.table.boxes')}</th>{#if compare}<th scope="col" class="text-right">{t('analytics.table.previous', { label: current.label })}</th>{/if}</tr></thead>
+                    <tbody>{#each data.overview.series as point, index (point.period_start)}
+                        {@const before = compare?.series[index]}
+                        <tr><th scope="row" class="whitespace-nowrap font-medium">{point.period_start}</th>{#if hasVisitors}<td class="text-right">{number(point.visitors ?? 0)}</td>{/if}<td class="text-right">{number(point.page_views)}</td><td class="text-right">{number(point.article_views)}</td><td class="text-right">{number(point.box_appearances)}</td>{#if compare}<td class="text-right text-muted">{#if before}<span title={before.period_start}>{number(before[metric] ?? 0)}</span>{/if}</td>{/if}</tr>
                     {/each}</tbody>
                 </table>
             </div>
